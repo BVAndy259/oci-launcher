@@ -48,6 +48,7 @@ jobs:
           N=$(oci compute instance list --compartment-id "$OCI_TENANCY_OCID" \
               --display-name mc-server \
               --query "length(data[?\"lifecycle-state\" != 'TERMINATED'])" --raw-output)
+          N=${N:-0}
           if [ "$N" != "0" ]; then
             echo "Ya existe una instancia mc-server. Desactivo el flujo."
             gh workflow disable oci-launch.yml --repo "$GITHUB_REPOSITORY"
