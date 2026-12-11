@@ -1,0 +1,86 @@
+name: Intentar crear instancia OCI
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: oci-launch
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+      OCI_IMAGE_OCID: ${{ secrets.OCI_IMAGE_OCID }}
+      SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      AD: "pWwN:SA-SAOPAULO-1-AD-1"
+      OCPUS: "2"
+      MEM_GB: "12"
+    steps:
+      - name: Instalar OCI CLI
+        run: pip install oci-cli
+
+      - name: Configurar credenciales
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "$OCI_USER_OCID" "$OCI_FINGERPRINT" "$OCI_TENANCY_OCID" "$OCI_REGION" "$HOME/.oci/key.pem" \
+            > ~/.oci/config
+          chmod 600 ~/.oci/config
+
+      - name: Intentar crear la instancia
+        run: |
+          N=$(oci compute instance list --compartment-id "$OCI_TENANCY_OCID" \
+              --display-name mc-server \
+              --query "length(data[?\"lifecycle-state\" != 'TERMINATED'])" --raw-output)
+          if [ "$N" != "0" ]; then
+            echo "Ya existe una instancia mc-server. Desactivo el flujo."
+            gh workflow disable oci-launch.yml --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
+
+          echo "$SSH_PUBLIC_KEY" > /tmp/key.pub
+          echo "{\"ocpus\": $OCPUS, \"memoryInGBs\": $MEM_GB}" > /tmp/shape.json
+
+          set +e
+          OUT=$(oci compute instance launch \
+            --compartment-id "$OCI_TENANCY_OCID" \
+            --availability-domain "$AD" \
+            --shape VM.Standard.A1.Flex \
+            --shape-config file:///tmp/shape.json \
+            --image-id "$OCI_IMAGE_OCID" \
+            --subnet-id "$OCI_SUBNET_OCID" \
+            --assign-public-ip true \
+            --display-name mc-server \
+            --boot-volume-size-in-gbs 100 \
+            --ssh-authorized-keys-file /tmp/key.pub 2>&1)
+          RC=$?
+          set -e
+
+          if [ $RC -eq 0 ]; then
+            echo "INSTANCIA CREADA"
+            gh workflow disable oci-launch.yml --repo "$GITHUB_REPOSITORY"
+            exit 1   # falla a propósito para que GitHub te envíe un correo
+          elif echo "$OUT" | grep -q "Out of host capacity"; then
+            echo "Sin capacidad, se reintenta en la próxima ejecución."
+          elif echo "$OUT" | grep -qE "TooManyRequests|429"; then
+            echo "Límite de peticiones, se reintenta más tarde."
+          else
+            echo "Error inesperado:"; echo "$OUT"
+            exit 1
+          fi
