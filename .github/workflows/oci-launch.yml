@@ -41,7 +41,7 @@ jobs:
             > ~/.oci/config
           chmod 600 ~/.oci/config
 
-      - name: Intentar crear la instancia
+      - name: Intentar crear la instancia (en bucle)
         run: |
           N=$(oci compute instance list --compartment-id "$OCI_TENANCY_OCID" \
               --display-name mc-server \
@@ -56,30 +56,38 @@ jobs:
           echo "$SSH_PUBLIC_KEY" > /tmp/key.pub
           echo "{\"ocpus\": $OCPUS, \"memoryInGBs\": $MEM_GB}" > /tmp/shape.json
 
-          set +e
-          OUT=$(oci compute instance launch \
-            --compartment-id "$OCI_TENANCY_OCID" \
-            --availability-domain "$AD" \
-            --shape VM.Standard.A1.Flex \
-            --shape-config file:///tmp/shape.json \
-            --image-id "$OCI_IMAGE_OCID" \
-            --subnet-id "$OCI_SUBNET_OCID" \
-            --assign-public-ip true \
-            --display-name mc-server \
-            --boot-volume-size-in-gbs 100 \
-            --ssh-authorized-keys-file /tmp/key.pub 2>&1)
-          RC=$?
-          set -e
+          END=$(( $(date +%s) + 18900 ))
+          INTENTO=0
+          while [ "$(date +%s)" -lt "$END" ]; do
+            INTENTO=$((INTENTO+1))
+            set +e
+            OUT=$(oci compute instance launch \
+              --compartment-id "$OCI_TENANCY_OCID" \
+              --availability-domain "$AD" \
+              --shape VM.Standard.A1.Flex \
+              --shape-config file:///tmp/shape.json \
+              --image-id "$OCI_IMAGE_OCID" \
+              --subnet-id "$OCI_SUBNET_OCID" \
+              --assign-public-ip true \
+              --display-name mc-server \
+              --boot-volume-size-in-gbs 100 \
+              --ssh-authorized-keys-file /tmp/key.pub 2>&1)
+            RC=$?
+            set -e
 
-          if [ $RC -eq 0 ]; then
-            echo "INSTANCIA CREADA"
-            gh workflow disable oci-launch.yml --repo "$GITHUB_REPOSITORY"
-            exit 1   # falla a propósito para que GitHub te envíe un correo
-          elif echo "$OUT" | grep -q "Out of host capacity"; then
-            echo "Sin capacidad, se reintenta en la próxima ejecución."
-          elif echo "$OUT" | grep -qE "TooManyRequests|429"; then
-            echo "Límite de peticiones, se reintenta más tarde."
-          else
-            echo "Error inesperado:"; echo "$OUT"
-            exit 1
-          fi
+            if [ $RC -eq 0 ]; then
+              echo "INSTANCIA CREADA en el intento $INTENTO"
+              gh workflow disable oci-launch.yml --repo "$GITHUB_REPOSITORY"
+              exit 1   # falla a propósito para que GitHub te envíe un correo
+            elif echo "$OUT" | grep -qiE "out of (host )?capacity"; then
+              echo "$(date +%H:%M:%S) intento $INTENTO: sin capacidad"
+              sleep 120
+            elif echo "$OUT" | grep -qE "TooManyRequests|429"; then
+              echo "$(date +%H:%M:%S) límite de peticiones, espero 10 minutos"
+              sleep 600
+            else
+              echo "Error inesperado:"; echo "$OUT"
+              exit 1
+            fi
+          done
+          echo "Tiempo agotado sin capacidad. Puedes volver a lanzar el flujo."
